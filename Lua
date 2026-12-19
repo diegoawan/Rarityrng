@@ -1,0 +1,1039 @@
+-- Load IncrementalUI
+local UI = getgenv().IncrementalUI
+if not UI then
+    local ok, result = pcall(function()
+        return loadstring(game:HttpGet("https://raw.githubusercontent.com/diegoawan/IncrementalUi/refs/heads/main/Lua"))()
+    end)
+    UI = getgenv().IncrementalUI or (ok and result) or nil
+end
+if not UI then
+    warn("[AutoFarm] Failed to load IncrementalUI library.")
+    return
+end
+
+local Players = game:GetService("Players")
+local plr = Players.LocalPlayer
+local HttpService = game:GetService("HttpService")
+
+-- ============================================================
+-- Config persistence
+-- ============================================================
+local CONFIG_FILE   = "AutoFarm_Config.json"
+local CONFIG_GENV   = "AutoFarm_Saved"
+local hasFileApi    = (isfile and readfile and writefile) ~= nil
+
+local Defaults = {
+    AutoTier          = false,
+    AutoDaily         = false,
+    AutoFree          = false,
+    AutoPotions       = false,
+    AutoDesert        = false,
+    AutoEasyEnter     = false,
+    AutoMediumEnter   = false,
+    EasyInterval      = 30,
+    MediumInterval    = 30,
+    AutoEasyMobs      = false,
+    AutoMediumMobs    = false,
+    WalkSpeedEnabled  = false,
+    WalkSpeed         = 60,
+    AntiAfk           = false,
+    Debug             = false,
+    AutoSanta         = false,
+    AutoXmas          = false,
+    AutoPresent       = false,
+    AutoHouses        = false,
+}
+
+local Saved = {}
+for k, v in pairs(Defaults) do Saved[k] = v end
+
+local function loadConfig()
+    local raw
+    if hasFileApi then
+        local ok = pcall(function()
+            if isfile(CONFIG_FILE) then raw = readfile(CONFIG_FILE) end
+        end)
+        if not ok then raw = nil end
+    else
+        local stored = getgenv()[CONFIG_GENV]
+        if type(stored) == "table" then
+            for k, v in pairs(stored) do
+                if Defaults[k] ~= nil and type(v) == type(Defaults[k]) then
+                    Saved[k] = v
+                end
+            end
+        end
+        return
+    end
+    if not raw or raw == "" then return end
+    local okDecode, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not okDecode or type(data) ~= "table" then return end
+    for k, v in pairs(data) do
+        if Defaults[k] ~= nil and type(v) == type(Defaults[k]) then
+            Saved[k] = v
+        end
+    end
+end
+
+local function saveConfig()
+    if hasFileApi then
+        local ok, content = pcall(function() return HttpService:JSONEncode(Saved) end)
+        if ok then pcall(writefile, CONFIG_FILE, content) end
+    else
+        local copy = {}
+        for k, v in pairs(Saved) do copy[k] = v end
+        getgenv()[CONFIG_GENV] = copy
+    end
+end
+
+loadConfig()
+
+-- ============================================================
+-- Runtime state
+-- ============================================================
+local Runtime = {
+    PotionIndex = 1,
+    DesertIndex = 1,
+    SantaIndex  = 1,
+    XmasIndex   = 1,
+    -- Auto-detected data (session-only, not persisted)
+    HouseBuf        = nil,   -- captured christmasHouse buffer (string)
+    PresentPackets  = {},    -- [{uuid=..., buf=...}] captured from user clicks
+}
+
+local function log(...)
+    if Saved.Debug then print("[AutoFarm]", ...) end
+end
+
+local function bool(v)
+    if type(v) == "boolean" then return v end
+    if type(v) == "table" and type(v.Value) == "boolean" then return v.Value end
+    return not not v
+end
+
+-- ============================================================
+-- Buffer helpers
+-- ============================================================
+local function bufferToString(buf)
+    if not buf then return nil end
+    if typeof(buf) ~= "buffer" then return nil end
+    local ok, str = pcall(function() return buffer.tostring(buf) end)
+    if ok and str then return str end
+    ok, str = pcall(function()
+        local len = buffer.len(buf)
+        local parts = {}
+        for i = 0, len - 1 do
+            parts[#parts+1] = string.char(buffer.readu8(buf, i))
+        end
+        return table.concat(parts)
+    end)
+    if ok and str then return str end
+    return nil
+end
+
+-- ============================================================
+-- ByteNet fire helper
+-- ============================================================
+local cachedRemote
+local function getRemote()
+    if cachedRemote and cachedRemote.Parent then return cachedRemote end
+    local ok, remote = pcall(function()
+        local rs = game:GetService("ReplicatedStorage")
+        return rs
+            :WaitForChild("Packages", 10)
+            :WaitForChild("Packets", 10)
+            :WaitForChild("lib", 10)
+            :WaitForChild("system", 10)
+            :WaitForChild("ByteNetReliable", 10)
+    end)
+    if ok and remote then cachedRemote = remote; return remote end
+    return nil
+end
+
+local function fire(buf)
+    local remote = getRemote()
+    if not remote then
+        warn("[AutoFarm] ByteNetReliable remote not found.")
+        return false
+    end
+    local ok, err = pcall(function()
+        remote:FireServer(buffer.fromstring(buf))
+    end)
+    if not ok then warn("[AutoFarm] fire error:", err); return false end
+    log("fired", string.format("%q", buf))
+    return true
+end
+
+-- ============================================================
+-- Mob/instance helpers
+-- ============================================================
+local function resolveChar(mobNode)
+    if not mobNode then return nil end
+    local c = mobNode:FindFirstChild("Character")
+    if c then
+        if c:IsA("ObjectValue") then return c.Value end
+        return c
+    end
+    local attr = mobNode:GetAttribute("Character")
+    if typeof(attr) == "Instance" then return attr end
+    if mobNode:IsA("Model") or mobNode:IsA("BasePart") then return mobNode end
+    return nil
+end
+
+local function getPos(inst)
+    if not inst then return nil end
+    if inst:IsA("ObjectValue") then return getPos(inst.Value) end
+    if inst:IsA("BasePart") then return inst.Position end
+    if inst:IsA("Model") then
+        if inst.PrimaryPart then return inst.PrimaryPart.Position end
+        local hrp = inst:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp:IsA("BasePart") then return hrp.Position end
+        local ok, cf = pcall(function() return inst:GetPivot() end)
+        if ok and cf then return cf.Position end
+    end
+    if inst:IsA("Folder") then
+        for _, d in ipairs(inst:GetDescendants()) do
+            if d:IsA("BasePart") then return d.Position end
+        end
+    end
+    return nil
+end
+
+local function walkTo(hum, pos, speed)
+    if not hum or not pos then return end
+    if speed and speed > 0 then
+        hum.WalkSpeed = speed
+    elseif hum.WalkSpeed <= 0 then
+        hum.WalkSpeed = 16
+    end
+    if hum.Sit then hum.Sit = false end
+    pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+    hum:MoveTo(pos)
+end
+
+-- Loop helpers
+local Toggles = {}
+local running = {}
+
+local function startLoop(flag, fn, interval, fireImmediately)
+    Toggles[flag] = true
+    if running[flag] then return end
+    running[flag] = true
+    task.spawn(function()
+        if fireImmediately then
+            pcall(fn)
+            local w = type(interval) == "function" and interval() or interval
+            task.wait(math.max(0.1, w or 1))
+        end
+        while Toggles[flag] do
+            pcall(fn)
+            local w = type(interval) == "function" and interval() or interval
+            task.wait(math.max(0.1, w or 1))
+        end
+        running[flag] = false
+    end)
+end
+
+local function stopLoop(flag)
+    Toggles[flag] = false
+end
+
+-- ============================================================
+-- Packets
+-- ============================================================
+local EASY_PACKET   = "1\001"
+local MEDIUM_PACKET = "1\002"
+
+local potionPackets = {
+    "\"\a\000Potions\000\001",
+    "\"\a\000Potions\000\002",
+    "\"\a\000Potions\000\003",
+}
+
+local desertPackets = {
+    "!\006\000Desert\001\001\000",
+    "!\006\000Desert\002\001\000",
+    "!\006\000Desert\003\001\000",
+    "!\006\000Desert\004\001\000",
+    "!\006\000Desert\005\001\000",
+    "!\006\000Desert\006\001\000",
+    "!\006\000Desert\a\001\000",
+    "!\006\000Desert\b\001\000",
+    "!\006\000Desert\t\001\000",
+    "!\006\000Desert\n\001\000",
+    "!\006\000Desert\v\001\000",
+}
+
+local santaPackets = {
+    "\"\005\000Santa\000\001",
+    "\"\005\000Santa\000\002",
+    "\"\005\000Santa\000\003",
+}
+
+local xmasPackets = {
+    "!\004\000Xmas\t\001\000",
+    "!\004\000Xmas\b\001\000",
+    "!\004\000Xmas\a\001\000",
+    "!\004\000Xmas\004\001\000",
+    "!\004\000Xmas\004\001\000",
+    "!\004\000Xmas\005\001\000",
+    "!\004\000Xmas\006\001\000",
+}
+
+-- ============================================================
+-- Remote watcher (hooks FireServer to auto-capture buffers)
+-- ============================================================
+local function installRemoteWatcher(notifyFn)
+    if _G._AutoFarmWatcherInstalled then return end
+    _G._AutoFarmWatcherInstalled = true
+
+    local remote = getRemote()
+    if not remote then
+        warn("[AutoFarm] Remote not found — cannot install watcher")
+        return
+    end
+
+    local function process(self, method, ...)
+        if self ~= remote or method ~= "FireServer" then return end
+        local a1 = ...
+        if typeof(a1) ~= "buffer" then return end
+
+        local str = bufferToString(a1)
+        if not str then return end
+
+        -- House packet?
+        if str:find("christmasHouse", 1, true) then
+            if Runtime.HouseBuf ~= str then
+                Runtime.HouseBuf = str
+                print("[AutoFarm] ✓ House remote captured (len=" .. #str .. ")")
+                if notifyFn then
+                    notifyFn({
+                        Title = "House Remote Captured",
+                        Content = "Auto Houses can now fire 1-7 automatically.",
+                        Type = "Success",
+                        Duration = 4,
+                    })
+                end
+                -- Auto-start firing if Auto Houses toggle is already on
+                if Saved.AutoHouses and not running.AutoHouses then
+                    startLoop("AutoHouses", function()
+                        local buf = Runtime.HouseBuf
+                        if not buf then return end
+                        local rm = getRemote()
+                        if not rm then return end
+                        if getPresent() then return end
+                        for i = 1, 7 do
+                            if not Toggles.AutoHouses then break end
+                            if getPresent() then break end
+                            pcall(function()
+                                rm:FireServer(buffer.fromstring(buf), { { number = i } })
+                            end)
+                            task.wait(0.25)
+                        end
+                    end, 30, true)
+                end
+            end
+        end
+
+        -- Present packet? (starts with packet id 55 = '7', then len, then 0)
+        if #str >= 4 and str:byte(1) == 55 then
+            -- Extract UUID: bytes 4..end
+            local uuid = str:sub(4)
+            if #uuid == 36 and uuid:match("^[0-9a-fA-F%-]+$") then
+                local found = false
+                for _, p in ipairs(Runtime.PresentPackets) do
+                    if p.uuid == uuid then found = true; break end
+                end
+                if not found then
+                    Runtime.PresentPackets[#Runtime.PresentPackets + 1] = { uuid = uuid, buf = str }
+                    print("[AutoFarm] ✓ Present packet captured: " .. uuid)
+                    if notifyFn then
+                        notifyFn({
+                            Title = "Present Captured",
+                            Content = "UUID: " .. uuid,
+                            Type = "Success",
+                            Duration = 4,
+                        })
+                    end
+                end
+            end
+        end
+    end
+
+    -- Try hookmetamethod
+    if hookmetamethod and getnamecallmethod then
+        local oldNC
+        oldNC = hookmetamethod(game, "__namecall", function(self, ...)
+            pcall(process, self, getnamecallmethod(), ...)
+            return oldNC(self, ...)
+        end)
+        print("[AutoFarm] Watcher installed (hookmetamethod)")
+        return
+    end
+
+    -- Fallback: getrawmetatable
+    if getrawmetatable and newcclosure and setreadonly then
+        local mt = getrawmetatable(game)
+        local oldNC = mt.__namecall
+        setreadonly(mt, false)
+        mt.__namecall = newcclosure(function(self, ...)
+            pcall(process, self, getnamecallmethod(), ...)
+            return oldNC(self, ...)
+        end)
+        setreadonly(mt, true)
+        print("[AutoFarm] Watcher installed (getrawmetatable)")
+        return
+    end
+
+    warn("[AutoFarm] No metamethod hook available — watcher disabled")
+end
+
+-- ============================================================
+-- WalkSpeed enforcer
+-- ============================================================
+task.spawn(function()
+    while true do
+        task.wait(0.1)
+        if Saved.WalkSpeedEnabled then
+            local char = plr.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hum and hum.WalkSpeed ~= Saved.WalkSpeed then
+                hum.WalkSpeed = Saved.WalkSpeed
+            end
+        end
+    end
+end)
+
+-- ============================================================
+-- Mob farmer
+-- ============================================================
+local SPAWN_WAIT   = 15
+local ARRIVE_DIST  = 6
+local MOVE_TIMEOUT = 20
+
+local function runMobFarm(dungeonKey, flag)
+    Toggles[flag] = true
+    if running[flag] then return end
+    running[flag] = true
+
+    task.spawn(function()
+        while Toggles[flag] do
+            pcall(function()
+                local mobsContainer = workspace:FindFirstChild("Dungeons")
+                    and workspace.Dungeons:FindFirstChild("Mobs")
+                if not mobsContainer then return end
+                local dg = mobsContainer:FindFirstChild(tostring(dungeonKey))
+                if not dg then return end
+
+                for i = 1, 5 do
+                    if not Toggles[flag] then break end
+                    local mobNode = dg:FindFirstChild(tostring(i))
+                    local t0 = os.clock()
+                    while Toggles[flag] and not mobNode and os.clock() - t0 < SPAWN_WAIT do
+                        task.wait(0.25)
+                        mobNode = dg:FindFirstChild(tostring(i))
+                    end
+                    if not mobNode then continue end
+
+                    local charInst = resolveChar(mobNode)
+                    t0 = os.clock()
+                    while Toggles[flag] and not charInst and os.clock() - t0 < SPAWN_WAIT do
+                        task.wait(0.25)
+                        charInst = resolveChar(mobNode)
+                    end
+                    if not charInst then continue end
+
+                    local start = os.clock()
+                    while Toggles[flag] do
+                        local c = plr.Character
+                        local hum = c and c:FindFirstChildOfClass("Humanoid")
+                        local root = c and c:FindFirstChild("HumanoidRootPart")
+                        if not hum or not root then break end
+                        local pos = getPos(resolveChar(mobNode))
+                        if not pos then break end
+                        local speed = Saved.WalkSpeedEnabled and Saved.WalkSpeed or nil
+                        walkTo(hum, pos, speed)
+                        if (root.Position - pos).Magnitude <= ARRIVE_DIST then break end
+                        if os.clock() - start > MOVE_TIMEOUT then break end
+                        task.wait(0.15)
+                    end
+                end
+            end)
+            task.wait(0.3)
+        end
+        running[flag] = false
+    end)
+end
+
+-- ============================================================
+-- Persistent UI helpers
+-- ============================================================
+local function makePersistentToggle(section, opts)
+    local key = opts.Key
+    local initial = Saved[key]
+
+    local created = section:CreateToggle({
+        Name = opts.Name,
+        CurrentValue = initial,
+        Callback = function(v)
+            local b = bool(v)
+            Saved[key] = b
+            saveConfig()
+            if b then
+                if opts.OnEnable then pcall(opts.OnEnable) end
+            else
+                if opts.OnDisable then pcall(opts.OnDisable) end
+            end
+        end,
+    })
+
+    if initial then
+        if opts.OnEnable then pcall(opts.OnEnable) end
+    end
+
+    return created
+end
+
+local function makePersistentSlider(section, opts)
+    local key = opts.Key
+    local initial = Saved[key]
+
+    local created = section:CreateSlider({
+        Name = opts.Name,
+        Range = opts.Range,
+        Increment = opts.Increment,
+        CurrentValue = initial,
+        Suffix = opts.Suffix,
+        Callback = function(v)
+            Saved[key] = tonumber(v) or initial
+            saveConfig()
+            if opts.OnChange then pcall(opts.OnChange, Saved[key]) end
+        end,
+    })
+
+    if opts.OnChange then pcall(opts.OnChange, initial) end
+
+    return created
+end
+
+-- ============================================================
+-- Window
+-- ============================================================
+local Window = UI:CreateWindow({
+    Name = "Auto Farm",
+    Subtitle = "v1.5",
+    Theme = "GreyWhite",
+    Keybind = Enum.KeyCode.RightControl,
+})
+
+-- Install watcher after Window exists so we can notify
+installRemoteWatcher(function(opts) Window:Notify(opts) end)
+
+local MainTab      = Window:CreateTab("Main")
+local MerchantTab  = Window:CreateTab("Merchant")
+local DungeonTab   = Window:CreateTab("Dungeon")
+local ChristmasTab = Window:CreateTab("Christmas")
+local SettingsTab  = Window:CreateTab("Settings")
+
+-- ============================================================
+-- Main Tab
+-- ============================================================
+local MainSection = MainTab:CreateSection("Automation")
+
+makePersistentToggle(MainSection, {
+    Name = "Auto Tier", Key = "AutoTier",
+    OnEnable  = function() startLoop("AutoTier", function() fire("\017\000\t\000tierReset") end, 1) end,
+    OnDisable = function() stopLoop("AutoTier") end,
+})
+
+makePersistentToggle(MainSection, {
+    Name = "Auto Daily Chest", Key = "AutoDaily",
+    OnEnable  = function() startLoop("AutoDaily", function() fire("\017\000\v\000dailyReward") end, 1) end,
+    OnDisable = function() stopLoop("AutoDaily") end,
+})
+
+makePersistentToggle(MainSection, {
+    Name = "Auto Free Rewards", Key = "AutoFree",
+    OnEnable  = function() startLoop("AutoFree", function() fire("\017\000\n\000freeReward") end, 1) end,
+    OnDisable = function() stopLoop("AutoFree") end,
+})
+
+-- ============================================================
+-- Merchant Tab
+-- ============================================================
+local PotionSection = MerchantTab:CreateSection("Potions")
+makePersistentToggle(PotionSection, {
+    Name = "Auto Potions", Key = "AutoPotions",
+    OnEnable = function()
+        startLoop("AutoPotions", function()
+            fire(potionPackets[Runtime.PotionIndex])
+            Runtime.PotionIndex = Runtime.PotionIndex + 1
+            if Runtime.PotionIndex > #potionPackets then Runtime.PotionIndex = 1 end
+        end, 1)
+    end,
+    OnDisable = function() stopLoop("AutoPotions") end,
+})
+
+local DesertSection = MerchantTab:CreateSection("Desert Shop")
+makePersistentToggle(DesertSection, {
+    Name = "Auto Desert Shop", Key = "AutoDesert",
+    OnEnable = function()
+        startLoop("AutoDesert", function()
+            fire(desertPackets[Runtime.DesertIndex])
+            Runtime.DesertIndex = Runtime.DesertIndex + 1
+            if Runtime.DesertIndex > #desertPackets then Runtime.DesertIndex = 1 end
+        end, 1)
+    end,
+    OnDisable = function() stopLoop("AutoDesert") end,
+})
+
+-- ============================================================
+-- Dungeon Tab
+-- ============================================================
+local EnterSection = DungeonTab:CreateSection("Dungeon Entry")
+
+makePersistentSlider(EnterSection, {
+    Name = "Easy Dungeon Interval", Key = "EasyInterval",
+    Range = {10, 600}, Increment = 1, Suffix = "s",
+})
+
+makePersistentToggle(EnterSection, {
+    Name = "Auto Enter Easy Dungeon", Key = "AutoEasyEnter",
+    OnEnable = function()
+        startLoop("AutoEasyEnter", function() fire(EASY_PACKET) end,
+            function() return Saved.EasyInterval end, true)
+    end,
+    OnDisable = function() stopLoop("AutoEasyEnter") end,
+})
+
+makePersistentSlider(EnterSection, {
+    Name = "Medium Dungeon Interval", Key = "MediumInterval",
+    Range = {10, 600}, Increment = 1, Suffix = "s",
+})
+
+makePersistentToggle(EnterSection, {
+    Name = "Auto Enter Medium Dungeon", Key = "AutoMediumEnter",
+    OnEnable = function()
+        startLoop("AutoMediumEnter", function() fire(MEDIUM_PACKET) end,
+            function() return Saved.MediumInterval end, true)
+    end,
+    OnDisable = function() stopLoop("AutoMediumEnter") end,
+})
+
+EnterSection:CreateButton({
+    Name = "Test Fire: Easy Dungeon",
+    Callback = function()
+        local ok = fire(EASY_PACKET)
+        Window:Notify({Title="Test Easy", Content=ok and "OK" or "FAILED", Type=ok and "Success" or "Error", Duration=4})
+    end,
+})
+
+EnterSection:CreateButton({
+    Name = "Test Fire: Medium Dungeon",
+    Callback = function()
+        local ok = fire(MEDIUM_PACKET)
+        Window:Notify({Title="Test Medium", Content=ok and "OK" or "FAILED", Type=ok and "Success" or "Error", Duration=4})
+    end,
+})
+
+local MobsSection = DungeonTab:CreateSection("Mob Farming")
+makePersistentToggle(MobsSection, {
+    Name = "Auto Easy Mobs", Key = "AutoEasyMobs",
+    OnEnable  = function() runMobFarm(1, "AutoEasyMobs") end,
+    OnDisable = function() stopLoop("AutoEasyMobs") end,
+})
+makePersistentToggle(MobsSection, {
+    Name = "Auto Medium Mobs", Key = "AutoMediumMobs",
+    OnEnable  = function() runMobFarm(2, "AutoMediumMobs") end,
+    OnDisable = function() stopLoop("AutoMediumMobs") end,
+})
+
+local SpeedSection = DungeonTab:CreateSection("Walk Speed")
+makePersistentToggle(SpeedSection, {
+    Name = "Enable Custom Walk Speed", Key = "WalkSpeedEnabled",
+    OnEnable = function()
+        local char = plr.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then hum.WalkSpeed = Saved.WalkSpeed end
+    end,
+    OnDisable = function() end,
+})
+
+makePersistentSlider(SpeedSection, {
+    Name = "Walk Speed", Key = "WalkSpeed",
+    Range = {16, 300}, Increment = 1, Suffix = " studs/s",
+    OnChange = function(v)
+        if Saved.WalkSpeedEnabled then
+            local char = plr.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hum then hum.WalkSpeed = v end
+        end
+    end,
+})
+
+-- ============================================================
+-- Christmas Tab
+-- ============================================================
+local SantaSection = ChristmasTab:CreateSection("Santa Merchant")
+makePersistentToggle(SantaSection, {
+    Name = "Auto Santa Merchant", Key = "AutoSanta",
+    OnEnable = function()
+        startLoop("AutoSanta", function()
+            fire(santaPackets[Runtime.SantaIndex])
+            Runtime.SantaIndex = Runtime.SantaIndex + 1
+            if Runtime.SantaIndex > #santaPackets then Runtime.SantaIndex = 1 end
+        end, 1)
+    end,
+    OnDisable = function() stopLoop("AutoSanta") end,
+})
+
+SantaSection:CreateButton({
+    Name = "Test Fire: Santa",
+    Callback = function()
+        local ok = 0
+        for _, p in ipairs(santaPackets) do
+            if fire(p) then ok = ok + 1 end
+            task.wait(0.15)
+        end
+        Window:Notify({Title="Test Santa", Content=string.format("%d/%d", ok, #santaPackets), Type=(ok==#santaPackets) and "Success" or "Error", Duration=4})
+    end,
+})
+
+local XmasSection = ChristmasTab:CreateSection("Xmas Merchant")
+makePersistentToggle(XmasSection, {
+    Name = "Auto Xmas Merchant", Key = "AutoXmas",
+    OnEnable = function()
+        startLoop("AutoXmas", function()
+            fire(xmasPackets[Runtime.XmasIndex])
+            Runtime.XmasIndex = Runtime.XmasIndex + 1
+            if Runtime.XmasIndex > #xmasPackets then Runtime.XmasIndex = 1 end
+        end, 1)
+    end,
+    OnDisable = function() stopLoop("AutoXmas") end,
+})
+
+XmasSection:CreateButton({
+    Name = "Test Fire: Xmas",
+    Callback = function()
+        local ok = 0
+        for _, p in ipairs(xmasPackets) do
+            if fire(p) then ok = ok + 1 end
+            task.wait(0.15)
+        end
+        Window:Notify({Title="Test Xmas", Content=string.format("%d/%d", ok, #xmasPackets), Type=(ok==#xmasPackets) and "Success" or "Error", Duration=4})
+    end,
+})
+
+-- ------------------------------------------------------------
+-- Present helpers
+-- ------------------------------------------------------------
+local function getPresent()
+    local presents = workspace:FindFirstChild("Presents")
+    if not presents then return nil end
+    local drops = presents:FindFirstChild("Drops")
+    if not drops then return nil end
+    local p = drops:FindFirstChild("Present")
+    if p then return p end
+    for _, c in ipairs(drops:GetChildren()) do
+        if c.Name:lower():find("present") then return c end
+    end
+    return nil
+end
+
+-- Search the entire Presents tree for any UUID-format string
+local function findUuidCandidates(present)
+    local candidates = {}
+    local seen = {}
+
+    local function add(str, source)
+        if type(str) ~= "string" then return end
+        if #str ~= 36 then return end
+        if not str:match("^[0-9a-fA-F%-]+$") then return end
+        if seen[str] then return end
+        seen[str] = true
+        candidates[#candidates + 1] = { uuid = str, source = source }
+    end
+
+    -- Present + descendants
+    add(present.Name, "present.Name")
+    for k, v in pairs(present:GetAttributes()) do
+        add(v, "present.attr:" .. tostring(k))
+    end
+    for _, d in ipairs(present:GetDescendants()) do
+        add(d.Name, "desc.Name:" .. d.ClassName)
+        for k, v in pairs(d:GetAttributes()) do
+            add(v, "desc.attr:" .. d.ClassName .. ":" .. tostring(k))
+        end
+        if d:IsA("StringValue") then
+            add(d.Value, "StringValue:" .. d.Name)
+        end
+    end
+
+    return candidates
+end
+
+local function buildPresentBuf(uuid)
+    uuid = tostring(uuid)
+    return string.char(55, #uuid, 0) .. uuid
+end
+
+local function firePresentUuid(uuid)
+    return fire(buildPresentBuf(uuid))
+end
+
+-- ------------------------------------------------------------
+-- Present section
+-- ------------------------------------------------------------
+local PresentSection = ChristmasTab:CreateSection("Presents")
+
+makePersistentToggle(PresentSection, {
+    Name = "Auto Collect Present", Key = "AutoPresent",
+    OnEnable = function()
+        local lastFiredUuid = nil
+        local lastFireTime = 0
+        local fallbackUsed = false
+
+        startLoop("AutoPresent", function()
+            local present = getPresent()
+            if not present then
+                lastFiredUuid = nil
+                lastFireTime = 0
+                return
+            end
+
+            -- First: try candidates from the present tree
+            local candidates = findUuidCandidates(present)
+            for _, c in ipairs(candidates) do
+                if c.uuid ~= lastFiredUuid or (os.clock() - lastFireTime) >= 2 then
+                    if firePresentUuid(c.uuid) then
+                        lastFiredUuid = c.uuid
+                        lastFireTime = os.clock()
+                        log("present fired from tree:", c.source, c.uuid)
+                        return
+                    end
+                end
+            end
+
+            -- Second: try any UUID we've captured from manual clicks
+            for _, p in ipairs(Runtime.PresentPackets) do
+                if p.uuid ~= lastFiredUuid or (os.clock() - lastFireTime) >= 2 then
+                    if firePresentUuid(p.uuid) then
+                        lastFiredUuid = p.uuid
+                        lastFireTime = os.clock()
+                        log("present fired from captured:", p.uuid)
+                        return
+                    end
+                end
+            end
+
+            -- Nothing found
+            if not fallbackUsed then
+                fallbackUsed = true
+                Window:Notify({
+                    Title = "Auto Present: no UUID",
+                    Content = "No UUID found on present or descendants. Click a present once manually to capture its packet.",
+                    Type = "Warning",
+                    Duration = 6,
+                })
+            end
+        end, 0.5)
+    end,
+    OnDisable = function() stopLoop("AutoPresent") end,
+})
+
+PresentSection:CreateButton({
+    Name = "Debug: Dump Present Info",
+    Callback = function()
+        local p = getPresent()
+        if not p then
+            print("[AutoFarm] No present at workspace.Presents.Drops")
+            Window:Notify({Title="Debug Present", Content="No present found", Type="Error", Duration=4})
+            return
+        end
+        print("=== PRESENT DUMP ===")
+        print("Path:", p:GetFullName())
+        print("Class:", p.ClassName)
+        print("Name:", p.Name)
+        print("Attributes:")
+        for k, v in pairs(p:GetAttributes()) do
+            print(string.format("  %s = %s (%s)", tostring(k), tostring(v), typeof(v)))
+        end
+        print("Candidates found by scanner:")
+        for _, c in ipairs(findUuidCandidates(p)) do
+            print(string.format("  [%s] %s", c.source, c.uuid))
+        end
+        print("Descendants:")
+        for _, d in ipairs(p:GetDescendants()) do
+            print(string.format("  %s (%s)", d:GetFullName(), d.ClassName))
+            for k, v in pairs(d:GetAttributes()) do
+                print(string.format("    attr %s = %s (%s)", tostring(k), tostring(v), typeof(v)))
+            end
+            if d:IsA("StringValue") then
+                print(string.format("    StringValue = %s", d.Value))
+            end
+        end
+        print("=== END DUMP ===")
+        Window:Notify({Title="Debug Present", Content="Full dump printed to console (F9)", Type="Success", Duration=6})
+    end,
+})
+
+PresentSection:CreateButton({
+    Name = "Test: Fire Present (try candidates)",
+    Callback = function()
+        local p = getPresent()
+        if not p then
+            Window:Notify({Title="Test Present", Content="No present", Type="Error", Duration=4})
+            return
+        end
+        local candidates = findUuidCandidates(p)
+        if #candidates == 0 then
+            -- Try captured packets
+            if #Runtime.PresentPackets > 0 then
+                local last = Runtime.PresentPackets[#Runtime.PresentPackets]
+                local ok = firePresentUuid(last.uuid)
+                Window:Notify({Title="Test Present", Content="Used captured: " .. last.uuid, Type=ok and "Success" or "Error", Duration=5})
+                return
+            end
+            Window:Notify({Title="Test Present", Content="No candidates — click a present once to capture", Type="Warning", Duration=5})
+            return
+        end
+        local fired = 0
+        for _, c in ipairs(candidates) do
+            if firePresentUuid(c.uuid) then fired = fired + 1 end
+            task.wait(0.2)
+        end
+        Window:Notify({Title="Test Present", Content=string.format("Tried %d/%d candidates", fired, #candidates), Type="Success", Duration=5})
+    end,
+})
+
+-- ------------------------------------------------------------
+-- Houses section
+-- ------------------------------------------------------------
+local HouseSection = ChristmasTab:CreateSection("Christmas Houses")
+
+local function fireHouseWithBuf(buf, n)
+    local rm = getRemote()
+    if not rm or not buf then return false end
+    local ok = pcall(function()
+        rm:FireServer(buffer.fromstring(buf), { { number = n } })
+    end)
+    return ok
+end
+
+makePersistentToggle(HouseSection, {
+    Name = "Auto Collect Houses", Key = "AutoHouses",
+    OnEnable = function()
+        if not Runtime.HouseBuf then
+            Window:Notify({
+                Title = "House Remote: waiting",
+                Content = "Click any house manually — the script will capture the remote and start auto-firing 1-7 immediately.",
+                Type = "Warning",
+                Duration = 6,
+            })
+            -- Watcher will start the loop automatically when captured
+            return
+        end
+        startLoop("AutoHouses", function()
+            local buf = Runtime.HouseBuf
+            if not buf then return end
+            if getPresent() then return end
+
+            for i = 1, 7 do
+                if not Toggles.AutoHouses then break end
+                if getPresent() then break end
+                fireHouseWithBuf(buf, i)
+                task.wait(0.25)
+            end
+        end, 30, true)
+    end,
+    OnDisable = function() stopLoop("AutoHouses") end,
+})
+
+HouseSection:CreateButton({
+    Name = "Status: Show Captured Remote",
+    Callback = function()
+        if Runtime.HouseBuf then
+            print("[AutoFarm] Captured house buffer:", string.format("%q", Runtime.HouseBuf))
+            print("[AutoFarm] Length:", #Runtime.HouseBuf)
+            Window:Notify({
+                Title = "House Remote",
+                Content = string.format("CAPTURED (%d bytes) — check F9 for content", #Runtime.HouseBuf),
+                Type = "Success",
+                Duration = 5,
+            })
+        else
+            Window:Notify({
+                Title = "House Remote",
+                Content = "Not captured. Click a house manually.",
+                Type = "Warning",
+                Duration = 5,
+            })
+        end
+    end,
+})
+
+HouseSection:CreateButton({
+    Name = "Test: Fire All Houses",
+    Callback = function()
+        if not Runtime.HouseBuf then
+            Window:Notify({Title="Test Houses", Content="No remote captured — click a house first", Type="Error", Duration=5})
+            return
+        end
+        local ok = 0
+        for i = 1, 7 do
+            if fireHouseWithBuf(Runtime.HouseBuf, i) then ok = ok + 1 end
+            task.wait(0.25)
+        end
+        Window:Notify({Title="Test Houses", Content=string.format("%d/7 sent", ok), Type=(ok==7) and "Success" or "Warning", Duration=4})
+    end,
+})
+
+PresentSection:CreateParagraph({
+    Title = "How auto-capture works",
+    Content = "The script hooks FireServer. When you click a house or collect a present manually, it captures the exact packet the client sends (the header changes every rejoin) and stores it. Auto Houses + Auto Present then reuse the captured buffer instead of hardcoded ones.\n\n• Step 1: Click any house (or toggle Auto Houses ON first, then click)\n• Step 2: Script auto-captures → auto-fires 1-7 every 30s\n• For presents: click one manually to capture its UUID, or use 'Debug: Dump Present Info' to find it in the present tree",
+})
+
+-- ============================================================
+-- Settings Tab
+-- ============================================================
+local MiscSection = SettingsTab:CreateSection("Misc")
+makePersistentToggle(MiscSection, {
+    Name = "Anti AFK", Key = "AntiAfk",
+    OnEnable = function() if UI.AntiAfk ~= nil then UI.AntiAfk = true end end,
+    OnDisable = function() if UI.AntiAfk ~= nil then UI.AntiAfk = false end end,
+})
+
+makePersistentToggle(MiscSection, {
+    Name = "Debug Logging", Key = "Debug",
+    OnEnable = function() end, OnDisable = function() end,
+})
+
+local ConfigSection = SettingsTab:CreateSection("Config")
+ConfigSection:CreateParagraph({
+    Title = "Save Location",
+    Content = hasFileApi and ("File: " .. CONFIG_FILE) or "In-memory only",
+})
+
+ConfigSection:CreateButton({
+    Name = "Reset Saved Config",
+    Callback = function()
+        if hasFileApi then
+            pcall(function()
+                if isfile(CONFIG_FILE) then delfile(CONFIG_FILE) end
+            end)
+        end
+        getgenv()[CONFIG_GENV] = nil
+        for k, v in pairs(Defaults) do Saved[k] = v end
+        Window:Notify({Title="Config Reset", Content="Defaults saved.", Type="Success", Duration=5})
+    end,
+})
+
+-- ============================================================
+-- Notify
+-- ============================================================
+Window:Notify({
+    Title = "Auto Farm Loaded",
+    Content = "v1.5 — House remote auto-captures on manual click. Present uses multi-candidate UUID search.",
+    Type = "Success",
+    Duration = 5,
+})
