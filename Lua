@@ -111,10 +111,8 @@ local Runtime = {
 
 local DEFAULT_HOUSE_BUF = "\017\001\017\001\000\014\000christmasHouse"
 
--- v2.0: rate-limit-safe timing. Server drops fires beyond ~2/sec.
--- 0.5s between fires = 2/sec = matches your working manual test pattern.
 local HOUSE_FIRE_GAP     = 0.5
-local FORCE_HOUSE_CYCLE  = 3.0  -- individual Force House #N fires every 3s
+local FORCE_HOUSE_CYCLE  = 3.0
 
 local function log(...)
     if Saved.Debug then print("[AutoFarm]", ...) end
@@ -224,6 +222,16 @@ local function walkTo(hum, pos, speed)
     if hum.Sit then hum.Sit = false end
     pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
     hum:MoveTo(pos)
+end
+
+-- Noclip helper
+local function setCharacterNoClip(char, enabled)
+    if not char then return end
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then
+            part.CanCollide = not enabled
+        end
+    end
 end
 
 local Toggles = {}
@@ -337,7 +345,7 @@ local function installRemoteWatcher(notifyFn)
                 end
             end
 
-            -- Present packet
+            -- Present packet (still captured for debug, unused by walking toggle)
             if #str >= 4 and str:byte(1) == 55 then
                 local uuid = str:sub(4)
                 if #uuid == 36 and uuid:match("^[0-9a-fA-F%-]+$") then
@@ -535,7 +543,7 @@ end
 -- ============================================================
 local Window = UI:CreateWindow({
     Name = "Auto Farm",
-    Subtitle = "v2.0",
+    Subtitle = "v2.1",
     Theme = "GreyWhite",
     Keybind = Enum.KeyCode.RightControl,
 })
@@ -753,6 +761,37 @@ local function getPresent()
     return nil
 end
 
+-- Returns every present-like child under workspace.Presents.Drops
+local function getAllPresents()
+    local presents = workspace:FindFirstChild("Presents")
+    if not presents then return {} end
+    local drops = presents:FindFirstChild("Drops")
+    if not drops then return {} end
+    local list = {}
+    for _, c in ipairs(drops:GetChildren()) do
+        if c.Name:lower():find("present") then
+            table.insert(list, c)
+        end
+    end
+    return list
+end
+
+-- Pick the present whose position is closest to fromPos
+local function getClosestPresent(presents, fromPos)
+    local best, bestDist
+    for _, p in ipairs(presents) do
+        local pos = getPos(p)
+        if pos then
+            local dist = (pos - fromPos).Magnitude
+            if not bestDist or dist < bestDist then
+                best = p
+                bestDist = dist
+            end
+        end
+    end
+    return best
+end
+
 local function findUuidCandidates(present)
     local candidates = {}
     local seen = {}
@@ -783,70 +822,53 @@ local function findUuidCandidates(present)
     return candidates
 end
 
-local function buildPresentBuf(uuid)
-    uuid = tostring(uuid)
-    return string.char(55, #uuid, 0) .. uuid
-end
-
-local function firePresentUuid(uuid)
-    return fire(buildPresentBuf(uuid))
-end
-
 -- ------------------------------------------------------------
--- Present section
+-- Present section — v2.1 WALKING based (reverted from remote)
 -- ------------------------------------------------------------
 local PresentSection = ChristmasTab:CreateSection("Presents")
 
 makePersistentToggle(PresentSection, {
     Name = "Auto Collect Present", Key = "AutoPresent",
     OnEnable = function()
-        local lastFiredUuid = nil
-        local lastFireTime = 0
-        local fallbackUsed = false
-
         startLoop("AutoPresent", function()
-            local present = getPresent()
-            if not present then
-                lastFiredUuid = nil
-                lastFireTime = 0
-                return
+            -- Keep noclip on while the toggle is active so we never get stuck
+            local char = plr.Character
+            if not char then return end
+            setCharacterNoClip(char, true)
+
+            local presents = getAllPresents()
+            if #presents == 0 then return end
+
+            local hum  = char:FindFirstChildOfClass("Humanoid")
+            local root = char:FindFirstChild("HumanoidRootPart")
+            if not hum or not root then return end
+            if hum.Health <= 0 then return end
+
+            -- Pick the closest present to where we are RIGHT NOW
+            local closest = getClosestPresent(presents, root.Position)
+            if not closest then return end
+
+            -- Walk to it (NO walk-back — we stay wherever we land)
+            local t0 = os.clock()
+            while Toggles.AutoPresent and closest.Parent and char.Parent
+                  and hum.Health > 0 and os.clock() - t0 < 15 do
+                local pos = getPos(closest)
+                if not pos then break end
+                local speed = Saved.WalkSpeedEnabled and Saved.WalkSpeed or nil
+                walkTo(hum, pos, speed)
+                if (root.Position - pos).Magnitude <= 4 then break end
+                task.wait(0.15)
             end
 
-            local candidates = findUuidCandidates(present)
-            for _, c in ipairs(candidates) do
-                if c.uuid ~= lastFiredUuid or (os.clock() - lastFireTime) >= 2 then
-                    if firePresentUuid(c.uuid) then
-                        lastFiredUuid = c.uuid
-                        lastFireTime = os.clock()
-                        log("present fired from tree:", c.source, c.uuid)
-                        return
-                    end
-                end
-            end
-
-            for _, p in ipairs(Runtime.PresentPackets) do
-                if p.uuid ~= lastFiredUuid or (os.clock() - lastFireTime) >= 2 then
-                    if firePresentUuid(p.uuid) then
-                        lastFiredUuid = p.uuid
-                        lastFireTime = os.clock()
-                        log("present fired from captured:", p.uuid)
-                        return
-                    end
-                end
-            end
-
-            if not fallbackUsed then
-                fallbackUsed = true
-                Window:Notify({
-                    Title = "Auto Present: no UUID",
-                    Content = "No UUID found on present or descendants. Click a present once manually to capture its packet.",
-                    Type = "Warning",
-                    Duration = 6,
-                })
-            end
-        end, 0.5)
+            -- Give the pickup a moment to register
+            task.wait(0.5)
+        end, 0.3)
     end,
-    OnDisable = function() stopLoop("AutoPresent") end,
+    OnDisable = function()
+        stopLoop("AutoPresent")
+        local char = plr.Character
+        if char then setCharacterNoClip(char, false) end
+    end,
 })
 
 PresentSection:CreateButton({
@@ -885,36 +907,8 @@ PresentSection:CreateButton({
     end,
 })
 
-PresentSection:CreateButton({
-    Name = "Test: Fire Present (try candidates)",
-    Callback = function()
-        local p = getPresent()
-        if not p then
-            Window:Notify({Title="Test Present", Content="No present", Type="Error", Duration=4})
-            return
-        end
-        local candidates = findUuidCandidates(p)
-        if #candidates == 0 then
-            if #Runtime.PresentPackets > 0 then
-                local last = Runtime.PresentPackets[#Runtime.PresentPackets]
-                local ok = firePresentUuid(last.uuid)
-                Window:Notify({Title="Test Present", Content="Used captured: " .. last.uuid, Type=ok and "Success" or "Error", Duration=5})
-                return
-            end
-            Window:Notify({Title="Test Present", Content="No candidates — click a present once to capture", Type="Warning", Duration=5})
-            return
-        end
-        local fired = 0
-        for _, c in ipairs(candidates) do
-            if firePresentUuid(c.uuid) then fired = fired + 1 end
-            task.wait(0.2)
-        end
-        Window:Notify({Title="Test Present", Content=string.format("Tried %d/%d candidates", fired, #candidates), Type="Success", Duration=5})
-    end,
-})
-
 -- ============================================================
--- Christmas Houses — v2.0 REWRITE
+-- Christmas Houses — v2.0 (unchanged)
 -- ============================================================
 local HouseSection = ChristmasTab:CreateSection("Christmas Houses")
 
@@ -929,10 +923,6 @@ local function fireHouseWithBuf(buf, n)
     return ok
 end
 
--- ============================================================
--- Auto Houses (main toggle — was "Force Collect All")
--- Fires 1-7 sequentially, 0.5s between each (= 2 fires/sec, safe)
--- ============================================================
 makePersistentToggle(HouseSection, {
     Name = "Auto Houses", Key = "AutoHouses",
     OnEnable = function()
@@ -956,7 +946,6 @@ makePersistentToggle(HouseSection, {
             local buf = Runtime.HouseBuf or DEFAULT_HOUSE_BUF
             if not buf then return end
 
-            -- Fire 1-7 with 0.5s gap between each = 2/sec = under rate limit
             for i = 1, 7 do
                 if not Toggles.AutoHouses then return end
                 local ok = fireHouseWithBuf(buf, i)
@@ -968,9 +957,6 @@ makePersistentToggle(HouseSection, {
     OnDisable = function() stopLoop("AutoHouses") end,
 })
 
--- ============================================================
--- 7 individual Force House toggles (each fires its house every 3s)
--- ============================================================
 for houseNum = 1, 7 do
     makePersistentToggle(HouseSection, {
         Name = "Force House #" .. houseNum,
@@ -997,7 +983,12 @@ end
 
 HouseSection:CreateParagraph({
     Title = "v2.0 — How it works",
-    Content = "• Auto Houses: fires houses 1-7 sequentially, 0.5s between each (~2 fires/sec). This matches the rate your manual test button works at. Server rate-limits beyond ~2 fires/sec, so this is the max reliable speed.\n\n• Force House #1-#7: each toggle fires its specific house every 3 seconds. Use these to force-collect a specific house repeatedly.\n\n• Buffer: uses captured buffer (from clicking any house manually) or falls back to default. Watcher auto-captures on your first manual click.\n\n• If Auto Houses still only collects 2, check F9 with Debug Logging ON — the log will show which houses fired vs failed. If some fail, the server is rate-limiting; wait a few seconds and re-toggle.",
+    Content = "• Auto Houses: fires houses 1-7 sequentially, 0.5s between each (~2 fires/sec).\n\n• Force House #1-#7: each toggle fires its specific house every 3 seconds.\n\n• Buffer: uses captured buffer (from clicking any house manually) or falls back to default.",
+})
+
+PresentSection:CreateParagraph({
+    Title = "v2.1 — Auto Present: WALKING",
+    Content = "• Auto Collect Present walks to each present 1 by 1 — no remotes, no teleporting, no walk-back.\n\n• Scans workspace.Presents.Drops for all present-named children, sorts by distance from your current position, walks to the closest one, waits for pickup, then re-scans and picks the next closest.\n\n• Loops until every present is collected. Noclip stays on while the toggle is enabled so you never get stuck on terrain.\n\n• On toggle OFF, noclip is restored automatically.\n\n• Does not save/restore your original position — you end up wherever the last present was.",
 })
 
 -- ============================================================
@@ -1005,7 +996,7 @@ HouseSection:CreateParagraph({
 -- ============================================================
 local MiscSection = SettingsTab:CreateSection("Misc")
 makePersistentToggle(MiscSection, {
-    Name = "Anti AFK", Key = "AntiAfk",
+    Name = "Anti AFK", Key = "AutoAfk",
     OnEnable = function() if UI.AntiAfk ~= nil then UI.AntiAfk = true end end,
     OnDisable = function() if UI.AntiAfk ~= nil then UI.AntiAfk = false end end,
 })
@@ -1040,7 +1031,7 @@ ConfigSection:CreateButton({
 -- ============================================================
 Window:Notify({
     Title = "Auto Farm Loaded",
-    Content = "v2.0 — House section rewritten. Auto Houses fires 1-7 at 2/sec (rate-limit safe). 7 Force House toggles added.",
+    Content = "v2.1 — Auto Present back to walking (closest-first, no walk-back). Everything else unchanged.",
     Type = "Success",
     Duration = 5,
 })
