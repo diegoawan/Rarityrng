@@ -96,13 +96,12 @@ local Runtime = {
     DesertIndex = 1,
     SantaIndex  = 1,
     XmasIndex   = 1,
-    HouseBuf        = nil,   -- captured christmasHouse buffer (string)
-    PresentPackets  = {},    -- [{uuid=..., buf=...}] captured from user clicks
+    HouseBuf          = nil,     -- captured christmasHouse buffer (session-only)
+    HouseEverCaptured = false,   -- true once any house packet was seen this session
+    PresentPackets    = {},      -- [{uuid=..., buf=...}]
 }
 
--- NEW (v1.6): Default Christmas House buffer — new remote format.
--- Used as a fallback so Auto Houses works even before first manual click.
--- If headers rotate per rejoin, clicking a house once will update this at runtime.
+-- v1.7: Default 7-house buffer (matches new remote, manual=true)
 local DEFAULT_HOUSE_BUF = "\017\001\017\001\000\014\000christmasHouse"
 
 local function log(...)
@@ -215,7 +214,6 @@ local function walkTo(hum, pos, speed)
     hum:MoveTo(pos)
 end
 
--- Loop helpers
 local Toggles = {}
 local running = {}
 
@@ -285,43 +283,51 @@ local xmasPackets = {
 }
 
 -- ============================================================
--- Remote watcher (hooks FireServer to auto-capture buffers)
+-- Remote watcher (v1.7 — fixed install flag + retry + capture notif)
 -- ============================================================
 local function installRemoteWatcher(notifyFn)
     if _G._AutoFarmWatcherInstalled then return end
-    _G._AutoFarmWatcherInstalled = true
 
-    local remote = getRemote()
-    if not remote then
-        warn("[AutoFarm] Remote not found — cannot install watcher")
-        return
-    end
+    local function doInstall()
+        local remote = getRemote()
+        if not remote then return false end
 
-    local function process(self, method, ...)
-        if self ~= remote or method ~= "FireServer" then return end
-        local a1 = ...
-        if typeof(a1) ~= "buffer" then return end
+        local function process(self, method, ...)
+            if self ~= remote or method ~= "FireServer" then return end
+            local a1 = ...
+            if typeof(a1) ~= "buffer" then return end
 
-        local str = bufferToString(a1)
-        if not str then return end
+            local str = bufferToString(a1)
+            if not str then return end
 
-        -- House packet? (substring "christmasHouse" is stable across both formats)
-        if str:find("christmasHouse", 1, true) then
-            if Runtime.HouseBuf ~= str then
-                Runtime.HouseBuf = str
-                print("[AutoFarm] ✓ House remote captured (len=" .. #str .. ")")
-                if notifyFn then
-                    notifyFn({
-                        Title = "House Remote Captured",
-                        Content = "Auto Houses can now fire 1-7 automatically.",
-                        Type = "Success",
-                        Duration = 4,
-                    })
+            -- ---- House packet ----
+            if str:find("christmasHouse", 1, true) then
+                local isFirst = not Runtime.HouseEverCaptured
+                local isChanged = (Runtime.HouseBuf ~= str)
+
+                if isChanged or isFirst then
+                    Runtime.HouseBuf = str
+                    Runtime.HouseEverCaptured = true
+                    print(string.format(
+                        "[AutoFarm] ✓ House remote %s (len=%d)",
+                        isChanged and "captured" or "confirmed", #str
+                    ))
+                    if notifyFn then
+                        notifyFn({
+                            Title = isChanged and "House Remote Captured" or "House Remote Confirmed",
+                            Content = isChanged
+                                and "Auto Houses will use this captured buffer for all 7 houses."
+                                or "Buffer matches default. Auto Houses is using it.",
+                            Type = "Success",
+                            Duration = 4,
+                        })
+                    end
                 end
-                -- Auto-start firing if Auto Houses toggle is already on
+
+                -- Auto-start if Auto Houses is already on
                 if Saved.AutoHouses and not running.AutoHouses then
                     startLoop("AutoHouses", function()
-                        local buf = Runtime.HouseBuf
+                        local buf = Runtime.HouseBuf or DEFAULT_HOUSE_BUF
                         if not buf then return end
                         local rm = getRemote()
                         if not rm then return end
@@ -330,7 +336,6 @@ local function installRemoteWatcher(notifyFn)
                             if not Toggles.AutoHouses then break end
                             if getPresent() then break end
                             pcall(function()
-                                -- v1.6: includes manual=true for new remote
                                 rm:FireServer(buffer.fromstring(buf), { { number = i, manual = true } })
                             end)
                             task.wait(0.25)
@@ -338,56 +343,70 @@ local function installRemoteWatcher(notifyFn)
                     end, 30, true)
                 end
             end
-        end
 
-        -- Present packet? (starts with packet id 55 = '7', then len, then 0)
-        if #str >= 4 and str:byte(1) == 55 then
-            local uuid = str:sub(4)
-            if #uuid == 36 and uuid:match("^[0-9a-fA-F%-]+$") then
-                local found = false
-                for _, p in ipairs(Runtime.PresentPackets) do
-                    if p.uuid == uuid then found = true; break end
-                end
-                if not found then
-                    Runtime.PresentPackets[#Runtime.PresentPackets + 1] = { uuid = uuid, buf = str }
-                    print("[AutoFarm] ✓ Present packet captured: " .. uuid)
-                    if notifyFn then
-                        notifyFn({
-                            Title = "Present Captured",
-                            Content = "UUID: " .. uuid,
-                            Type = "Success",
-                            Duration = 4,
-                        })
+            -- ---- Present packet ----
+            if #str >= 4 and str:byte(1) == 55 then
+                local uuid = str:sub(4)
+                if #uuid == 36 and uuid:match("^[0-9a-fA-F%-]+$") then
+                    local found = false
+                    for _, p in ipairs(Runtime.PresentPackets) do
+                        if p.uuid == uuid then found = true; break end
+                    end
+                    if not found then
+                        Runtime.PresentPackets[#Runtime.PresentPackets + 1] = { uuid = uuid, buf = str }
+                        print("[AutoFarm] ✓ Present packet captured: " .. uuid)
+                        if notifyFn then
+                            notifyFn({
+                                Title = "Present Captured",
+                                Content = "UUID: " .. uuid,
+                                Type = "Success",
+                                Duration = 4,
+                            })
+                        end
                     end
                 end
             end
         end
+
+        if hookmetamethod and getnamecallmethod then
+            local oldNC
+            oldNC = hookmetamethod(game, "__namecall", function(self, ...)
+                pcall(process, self, getnamecallmethod(), ...)
+                return oldNC(self, ...)
+            end)
+            _G._AutoFarmWatcherInstalled = true
+            print("[AutoFarm] Watcher installed (hookmetamethod)")
+            return true
+        end
+
+        if getrawmetatable and newcclosure and setreadonly then
+            local mt = getrawmetatable(game)
+            local oldNC = mt.__namecall
+            setreadonly(mt, false)
+            mt.__namecall = newcclosure(function(self, ...)
+                pcall(process, self, getnamecallmethod(), ...)
+                return oldNC(self, ...)
+            end)
+            setreadonly(mt, true)
+            _G._AutoFarmWatcherInstalled = true
+            print("[AutoFarm] Watcher installed (getrawmetatable)")
+            return true
+        end
+
+        warn("[AutoFarm] No metamethod hook available — watcher disabled")
+        return false
     end
 
-    if hookmetamethod and getnamecallmethod then
-        local oldNC
-        oldNC = hookmetamethod(game, "__namecall", function(self, ...)
-            pcall(process, self, getnamecallmethod(), ...)
-            return oldNC(self, ...)
+    if not doInstall() then
+        task.spawn(function()
+            for i = 1, 30 do
+                task.wait(1)
+                if _G._AutoFarmWatcherInstalled then return end
+                if doInstall() then return end
+            end
+            warn("[AutoFarm] Watcher install failed after 30 retries")
         end)
-        print("[AutoFarm] Watcher installed (hookmetamethod)")
-        return
     end
-
-    if getrawmetatable and newcclosure and setreadonly then
-        local mt = getrawmetatable(game)
-        local oldNC = mt.__namecall
-        setreadonly(mt, false)
-        mt.__namecall = newcclosure(function(self, ...)
-            pcall(process, self, getnamecallmethod(), ...)
-            return oldNC(self, ...)
-        end)
-        setreadonly(mt, true)
-        print("[AutoFarm] Watcher installed (getrawmetatable)")
-        return
-    end
-
-    warn("[AutoFarm] No metamethod hook available — watcher disabled")
 end
 
 -- ============================================================
@@ -523,7 +542,7 @@ end
 -- ============================================================
 local Window = UI:CreateWindow({
     Name = "Auto Farm",
-    Subtitle = "v1.6",
+    Subtitle = "v1.7",
     Theme = "GreyWhite",
     Keybind = Enum.KeyCode.RightControl,
 })
@@ -902,12 +921,11 @@ PresentSection:CreateButton({
 })
 
 -- ------------------------------------------------------------
--- Houses section (v1.6 — new remote format)
+-- Houses section (v1.7)
 -- ------------------------------------------------------------
 local HouseSection = ChristmasTab:CreateSection("Christmas Houses")
 
--- v1.6: Fires with `manual = true` (required by new remote).
--- Uses provided buffer, else captured buffer, else DEFAULT_HOUSE_BUF.
+-- v1.7: uses captured buffer for ALL 7 houses (number changes, manual=true)
 local function fireHouseWithBuf(buf, n)
     local rm = getRemote()
     if not rm then return false end
@@ -919,19 +937,28 @@ local function fireHouseWithBuf(buf, n)
     return ok
 end
 
+local function getHouseSource()
+    if Runtime.HouseBuf and Runtime.HouseBuf ~= DEFAULT_HOUSE_BUF then
+        return "captured", Runtime.HouseBuf
+    end
+    return "default", Runtime.HouseBuf or DEFAULT_HOUSE_BUF
+end
+
 makePersistentToggle(HouseSection, {
     Name = "Auto Collect Houses", Key = "AutoHouses",
     OnEnable = function()
-        -- v1.6: If no capture yet, seed with DEFAULT_HOUSE_BUF so it works immediately.
-        if not Runtime.HouseBuf then
-            Runtime.HouseBuf = DEFAULT_HOUSE_BUF
+        -- v1.7: Do NOT pre-fill Runtime.HouseBuf. Loop uses (captured or default).
+        -- This lets the watcher notify on the FIRST manual click even if it matches default.
+        local source = getHouseSource()
+        if source == "default" then
             Window:Notify({
                 Title = "House Remote",
-                Content = "Using default buffer. Click a house once if it stops working (captures current-session header).",
+                Content = "No capture yet — using default buffer. Click a house once to capture this session's header (optional; default usually works).",
                 Type = "Warning",
                 Duration = 6,
             })
         end
+
         startLoop("AutoHouses", function()
             local buf = Runtime.HouseBuf or DEFAULT_HOUSE_BUF
             if not buf then return end
@@ -949,46 +976,37 @@ makePersistentToggle(HouseSection, {
 })
 
 HouseSection:CreateButton({
-    Name = "Status: Show Captured Remote",
+    Name = "Status: Show House Remote Info",
     Callback = function()
-        if Runtime.HouseBuf and Runtime.HouseBuf ~= DEFAULT_HOUSE_BUF then
-            print("[AutoFarm] Captured house buffer:", string.format("%q", Runtime.HouseBuf))
-            print("[AutoFarm] Length:", #Runtime.HouseBuf)
-            Window:Notify({
-                Title = "House Remote",
-                Content = string.format("CAPTURED (%d bytes) — check F9 for content", #Runtime.HouseBuf),
-                Type = "Success",
-                Duration = 5,
-            })
-        elseif Runtime.HouseBuf == DEFAULT_HOUSE_BUF then
-            print("[AutoFarm] Currently using DEFAULT_HOUSE_BUF:", string.format("%q", DEFAULT_HOUSE_BUF))
-            Window:Notify({
-                Title = "House Remote",
-                Content = "Using DEFAULT buffer. Click a house once to capture live header.",
-                Type = "Warning",
-                Duration = 5,
-            })
-        else
-            print("[AutoFarm] DEFAULT_HOUSE_BUF:", string.format("%q", DEFAULT_HOUSE_BUF))
-            Window:Notify({
-                Title = "House Remote",
-                Content = "No captured buffer. DEFAULT is available as fallback.",
-                Type = "Warning",
-                Duration = 5,
-            })
-        end
+        local source, buf = getHouseSource()
+        print("[AutoFarm] === HOUSE REMOTE STATUS ===")
+        print("Watcher installed:", _G._AutoFarmWatcherInstalled == true)
+        print("Ever captured:", Runtime.HouseEverCaptured)
+        print("Source:", source)
+        print("Buffer length:", #buf)
+        print("Buffer (quoted):", string.format("%q", buf))
+        print("Matches default:", buf == DEFAULT_HOUSE_BUF)
+        print("[AutoFarm] ============================")
+
+        Window:Notify({
+            Title = "House Remote",
+            Content = string.format(
+                "Source: %s | Watcher: %s | EverCaptured: %s | len=%d",
+                source,
+                _G._AutoFarmWatcherInstalled and "OK" or "MISSING",
+                tostring(Runtime.HouseEverCaptured),
+                #buf
+            ),
+            Type = (source == "captured") and "Success" or "Warning",
+            Duration = 6,
+        })
     end,
 })
 
 HouseSection:CreateButton({
-    Name = "Test: Fire All Houses (1-7)",
+    Name = "Test: Fire All Houses (1-7, manual=true)",
     Callback = function()
-        local buf = Runtime.HouseBuf or DEFAULT_HOUSE_BUF
-        local source = (Runtime.HouseBuf and Runtime.HouseBuf ~= DEFAULT_HOUSE_BUF) and "captured" or "default"
-        if not buf then
-            Window:Notify({Title="Test Houses", Content="No buffer available", Type="Error", Duration=5})
-            return
-        end
+        local source, buf = getHouseSource()
         local ok = 0
         for i = 1, 7 do
             if fireHouseWithBuf(buf, i) then ok = ok + 1 end
@@ -1004,22 +1022,37 @@ HouseSection:CreateButton({
 })
 
 HouseSection:CreateButton({
-    Name = "Test: Fire House #4 (matches sample)",
+    Name = "Test: Fire House #4 only (manual=true)",
     Callback = function()
-        local buf = Runtime.HouseBuf or DEFAULT_HOUSE_BUF
+        local source, buf = getHouseSource()
         local ok = fireHouseWithBuf(buf, 4)
         Window:Notify({
             Title = "Test House #4",
-            Content = ok and "Sent with manual=true" or "FAILED",
+            Content = string.format("%s (using %s buf)", ok and "Sent" or "FAILED", source),
             Type = ok and "Success" or "Error",
             Duration = 4,
         })
     end,
 })
 
-PresentSection:CreateParagraph({
-    Title = "How auto-capture works",
-    Content = "The script hooks FireServer. When you click a house or collect a present manually, it captures the exact packet the client sends (the header changes every rejoin) and stores it. Auto Houses + Auto Present then reuse the captured buffer instead of hardcoded ones.\n\n• Step 1: Click any house (or toggle Auto Houses ON first, then click)\n• Step 2: Script auto-captures → auto-fires 1-7 every 30s\n• For presents: click one manually to capture its UUID, or use 'Debug: Dump Present Info' to find it in the present tree\n\nv1.6 change: House remote now fires with manual=true (required by new remote). DEFAULT_HOUSE_BUF is pre-seeded so Auto Houses works right after enabling.",
+HouseSection:CreateButton({
+    Name = "Debug: Force Reinstall Watcher",
+    Callback = function()
+        _G._AutoFarmWatcherInstalled = nil
+        installRemoteWatcher(function(opts) Window:Notify(opts) end)
+        task.wait(0.5)
+        Window:Notify({
+            Title = "Watcher Reinstall",
+            Content = _G._AutoFarmWatcherInstalled and "Installed OK" or "FAILED — check F9",
+            Type = _G._AutoFarmWatcherInstalled and "Success" or "Error",
+            Duration = 5,
+        })
+    end,
+})
+
+HouseSection:CreateParagraph({
+    Title = "How House Capture Works (v1.7)",
+    Content = "• Auto Houses fires 1-7 using the captured buffer, or DEFAULT if none captured yet.\n• Clicking a house manually triggers the watcher → captures the live buffer for this session → all 7 houses will use it going forward.\n• Default buffer: \"\\017\\001\\017\\001\\000\\014\\000christmasHouse\" with manual=true.\n• If default stops working after a rejoin (header rotated), click a house once to capture the new header.\n• 'Force Reinstall Watcher' resets the install flag and retries hooking — use if capture silently fails.",
 })
 
 -- ============================================================
@@ -1062,7 +1095,7 @@ ConfigSection:CreateButton({
 -- ============================================================
 Window:Notify({
     Title = "Auto Farm Loaded",
-    Content = "v1.6 — House remote now fires with manual=true. DEFAULT_HOUSE_BUF pre-seeded for instant use.",
+    Content = "v1.7 — Capture fixed. Default 7 houses use manual=true. Watcher retries on failure.",
     Type = "Success",
     Duration = 5,
 })
