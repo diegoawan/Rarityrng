@@ -42,6 +42,9 @@ local Defaults = {
     AutoXmas          = false,
     AutoPresent       = false,
     AutoHouses        = false,
+    -- v1.8
+    HouseDelay        = 0.5,     -- seconds between each house fire (1-7)
+    StopHousesOnPresent = false, -- if true, stop firing houses when a present exists
 }
 
 local Saved = {}
@@ -96,12 +99,11 @@ local Runtime = {
     DesertIndex = 1,
     SantaIndex  = 1,
     XmasIndex   = 1,
-    HouseBuf          = nil,     -- captured christmasHouse buffer (session-only)
-    HouseEverCaptured = false,   -- true once any house packet was seen this session
-    PresentPackets    = {},      -- [{uuid=..., buf=...}]
+    HouseBuf          = nil,
+    HouseEverCaptured = false,
+    PresentPackets    = {},
 }
 
--- v1.7: Default 7-house buffer (matches new remote, manual=true)
 local DEFAULT_HOUSE_BUF = "\017\001\017\001\000\014\000christmasHouse"
 
 local function log(...)
@@ -283,7 +285,7 @@ local xmasPackets = {
 }
 
 -- ============================================================
--- Remote watcher (v1.7 — fixed install flag + retry + capture notif)
+-- Remote watcher
 -- ============================================================
 local function installRemoteWatcher(notifyFn)
     if _G._AutoFarmWatcherInstalled then return end
@@ -331,14 +333,14 @@ local function installRemoteWatcher(notifyFn)
                         if not buf then return end
                         local rm = getRemote()
                         if not rm then return end
-                        if getPresent() then return end
+                        local delay = tonumber(Saved.HouseDelay) or 0.5
                         for i = 1, 7 do
                             if not Toggles.AutoHouses then break end
-                            if getPresent() then break end
+                            if Saved.StopHousesOnPresent and getPresent() then break end
                             pcall(function()
                                 rm:FireServer(buffer.fromstring(buf), { { number = i, manual = true } })
                             end)
-                            task.wait(0.25)
+                            task.wait(delay)
                         end
                     end, 30, true)
                 end
@@ -542,7 +544,7 @@ end
 -- ============================================================
 local Window = UI:CreateWindow({
     Name = "Auto Farm",
-    Subtitle = "v1.7",
+    Subtitle = "v1.8",
     Theme = "GreyWhite",
     Keybind = Enum.KeyCode.RightControl,
 })
@@ -921,11 +923,10 @@ PresentSection:CreateButton({
 })
 
 -- ------------------------------------------------------------
--- Houses section (v1.7)
+-- Houses section (v1.8 — present check removed, delay configurable)
 -- ------------------------------------------------------------
 local HouseSection = ChristmasTab:CreateSection("Christmas Houses")
 
--- v1.7: uses captured buffer for ALL 7 houses (number changes, manual=true)
 local function fireHouseWithBuf(buf, n)
     local rm = getRemote()
     if not rm then return false end
@@ -944,31 +945,43 @@ local function getHouseSource()
     return "default", Runtime.HouseBuf or DEFAULT_HOUSE_BUF
 end
 
+-- v1.8 sliders
+makePersistentSlider(HouseSection, {
+    Name = "House Fire Delay", Key = "HouseDelay",
+    Range = {0.1, 2.0}, Increment = 0.1, Suffix = "s",
+})
+
+makePersistentToggle(HouseSection, {
+    Name = "Stop Houses On Present (old behavior)", Key = "StopHousesOnPresent",
+    OnEnable = function() end, OnDisable = function() end,
+})
+
 makePersistentToggle(HouseSection, {
     Name = "Auto Collect Houses", Key = "AutoHouses",
     OnEnable = function()
-        -- v1.7: Do NOT pre-fill Runtime.HouseBuf. Loop uses (captured or default).
-        -- This lets the watcher notify on the FIRST manual click even if it matches default.
         local source = getHouseSource()
         if source == "default" then
             Window:Notify({
                 Title = "House Remote",
-                Content = "No capture yet — using default buffer. Click a house once to capture this session's header (optional; default usually works).",
+                Content = "No capture yet — using default buffer. Click a house once to capture this session's header (optional).",
                 Type = "Warning",
-                Duration = 6,
+                Duration = 5,
             })
         end
 
         startLoop("AutoHouses", function()
             local buf = Runtime.HouseBuf or DEFAULT_HOUSE_BUF
             if not buf then return end
-            if getPresent() then return end
+            -- v1.8: present check is now OPTIONAL, default OFF
+            if Saved.StopHousesOnPresent and getPresent() then return end
 
+            local delay = tonumber(Saved.HouseDelay) or 0.5
             for i = 1, 7 do
                 if not Toggles.AutoHouses then break end
-                if getPresent() then break end
-                fireHouseWithBuf(buf, i)
-                task.wait(0.25)
+                if Saved.StopHousesOnPresent and getPresent() then break end
+                local ok = fireHouseWithBuf(buf, i)
+                log("house", i, ok and "fired" or "failed")
+                task.wait(delay)
             end
         end, 30, true)
     end,
@@ -986,18 +999,55 @@ HouseSection:CreateButton({
         print("Buffer length:", #buf)
         print("Buffer (quoted):", string.format("%q", buf))
         print("Matches default:", buf == DEFAULT_HOUSE_BUF)
+        print("HouseDelay:", Saved.HouseDelay)
+        print("StopHousesOnPresent:", Saved.StopHousesOnPresent)
         print("[AutoFarm] ============================")
 
         Window:Notify({
             Title = "House Remote",
             Content = string.format(
-                "Source: %s | Watcher: %s | EverCaptured: %s | len=%d",
+                "Source: %s | Watcher: %s | Delay: %.1fs | StopOnPresent: %s",
                 source,
                 _G._AutoFarmWatcherInstalled and "OK" or "MISSING",
-                tostring(Runtime.HouseEverCaptured),
-                #buf
+                Saved.HouseDelay or 0.5,
+                tostring(Saved.StopHousesOnPresent)
             ),
             Type = (source == "captured") and "Success" or "Warning",
+            Duration = 6,
+        })
+    end,
+})
+
+HouseSection:CreateButton({
+    Name = "Debug: Show House State",
+    Callback = function()
+        print("[AutoFarm] === HOUSE STATE DEBUG ===")
+        local p = getPresent()
+        if p then
+            print("getPresent(): FOUND ->", p:GetFullName())
+        else
+            print("getPresent(): nil")
+        end
+        local drops = workspace:FindFirstChild("Presents") and workspace.Presents:FindFirstChild("Drops")
+        if drops then
+            print("Presents.Drops children:")
+            for _, c in ipairs(drops:GetChildren()) do
+                print("  ", c.Name, c.ClassName)
+            end
+        else
+            print("workspace.Presents.Drops: MISSING")
+        end
+        print("Toggles.AutoHouses:", Toggles.AutoHouses)
+        print("running.AutoHouses:", running.AutoHouses)
+        print("Saved.AutoHouses:", Saved.AutoHouses)
+        print("Saved.StopHousesOnPresent:", Saved.StopHousesOnPresent)
+        print("Saved.HouseDelay:", Saved.HouseDelay)
+        print("[AutoFarm] =========================")
+
+        Window:Notify({
+            Title = "House State",
+            Content = p and ("Present: " .. p.Name) or "Present: nil",
+            Type = p and "Warning" or "Success",
             Duration = 6,
         })
     end,
@@ -1007,14 +1057,15 @@ HouseSection:CreateButton({
     Name = "Test: Fire All Houses (1-7, manual=true)",
     Callback = function()
         local source, buf = getHouseSource()
+        local delay = tonumber(Saved.HouseDelay) or 0.5
         local ok = 0
         for i = 1, 7 do
             if fireHouseWithBuf(buf, i) then ok = ok + 1 end
-            task.wait(0.25)
+            task.wait(delay)
         end
         Window:Notify({
             Title = "Test Houses",
-            Content = string.format("%d/7 sent (using %s buf)", ok, source),
+            Content = string.format("%d/7 sent (using %s buf, delay %.1fs)", ok, source, delay),
             Type = (ok == 7) and "Success" or "Warning",
             Duration = 4,
         })
@@ -1051,8 +1102,8 @@ HouseSection:CreateButton({
 })
 
 HouseSection:CreateParagraph({
-    Title = "How House Capture Works (v1.7)",
-    Content = "• Auto Houses fires 1-7 using the captured buffer, or DEFAULT if none captured yet.\n• Clicking a house manually triggers the watcher → captures the live buffer for this session → all 7 houses will use it going forward.\n• Default buffer: \"\\017\\001\\017\\001\\000\\014\\000christmasHouse\" with manual=true.\n• If default stops working after a rejoin (header rotated), click a house once to capture the new header.\n• 'Force Reinstall Watcher' resets the install flag and retries hooking — use if capture silently fails.",
+    Title = "v1.8 — Why only 2 houses were collected",
+    Content = "v1.7 had a getPresent() early-exit that broke the house loop after ~2 fires whenever ANY present object existed in workspace.Presents.Drops. That check is now REMOVED by default — the loop always fires all 7 houses per cycle.\n\nIf you WANT the old 'stop on present' behavior, toggle 'Stop Houses On Present (old behavior)' ON.\n\nIf 7 houses still don't all work, increase 'House Fire Delay' to 1.0s+ (some servers rate-limit house fires). Use 'Debug: Show House State' if you need to see what getPresent() finds.",
 })
 
 -- ============================================================
@@ -1095,7 +1146,7 @@ ConfigSection:CreateButton({
 -- ============================================================
 Window:Notify({
     Title = "Auto Farm Loaded",
-    Content = "v1.7 — Capture fixed. Default 7 houses use manual=true. Watcher retries on failure.",
+    Content = "v1.8 — House loop no longer aborts on present. Fires all 7 houses every cycle. Delay configurable.",
     Type = "Success",
     Duration = 5,
 })
