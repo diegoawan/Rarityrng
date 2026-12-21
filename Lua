@@ -41,13 +41,15 @@ local Defaults = {
     AutoSanta         = false,
     AutoXmas          = false,
     AutoPresent       = false,
+    -- v2.0 houses
     AutoHouses        = false,
-    HouseDelay        = 0.5,
-    StopHousesOnPresent = false,
-    -- v1.9
-    AutoHousesForce     = false,
-    ForceBurstDelay     = 0.1,   -- delay between 7 fires within one burst
-    ForceCycleDelay     = 0.5,   -- delay between bursts
+    ForceHouse_1      = false,
+    ForceHouse_2      = false,
+    ForceHouse_3      = false,
+    ForceHouse_4      = false,
+    ForceHouse_5      = false,
+    ForceHouse_6      = false,
+    ForceHouse_7      = false,
 }
 
 local Saved = {}
@@ -108,6 +110,11 @@ local Runtime = {
 }
 
 local DEFAULT_HOUSE_BUF = "\017\001\017\001\000\014\000christmasHouse"
+
+-- v2.0: rate-limit-safe timing. Server drops fires beyond ~2/sec.
+-- 0.5s between fires = 2/sec = matches your working manual test pattern.
+local HOUSE_FIRE_GAP     = 0.5
+local FORCE_HOUSE_CYCLE  = 3.0  -- individual Force House #N fires every 3s
 
 local function log(...)
     if Saved.Debug then print("[AutoFarm]", ...) end
@@ -305,7 +312,7 @@ local function installRemoteWatcher(notifyFn)
             local str = bufferToString(a1)
             if not str then return end
 
-            -- ---- House packet ----
+            -- House packet
             if str:find("christmasHouse", 1, true) then
                 local isFirst = not Runtime.HouseEverCaptured
                 local isChanged = (Runtime.HouseBuf ~= str)
@@ -321,8 +328,8 @@ local function installRemoteWatcher(notifyFn)
                         notifyFn({
                             Title = isChanged and "House Remote Captured" or "House Remote Confirmed",
                             Content = isChanged
-                                and "All house modes will use this captured buffer."
-                                or "Buffer matches default. All house modes are using it.",
+                                and "All house toggles now use this captured buffer."
+                                or "Buffer matches default. All house toggles are using it.",
                             Type = "Success",
                             Duration = 4,
                         })
@@ -330,7 +337,7 @@ local function installRemoteWatcher(notifyFn)
                 end
             end
 
-            -- ---- Present packet ----
+            -- Present packet
             if #str >= 4 and str:byte(1) == 55 then
                 local uuid = str:sub(4)
                 if #uuid == 36 and uuid:match("^[0-9a-fA-F%-]+$") then
@@ -528,7 +535,7 @@ end
 -- ============================================================
 local Window = UI:CreateWindow({
     Name = "Auto Farm",
-    Subtitle = "v1.9",
+    Subtitle = "v2.0",
     Theme = "GreyWhite",
     Keybind = Enum.KeyCode.RightControl,
 })
@@ -906,9 +913,9 @@ PresentSection:CreateButton({
     end,
 })
 
--- ------------------------------------------------------------
--- Houses section (v1.9 — added Force toggle)
--- ------------------------------------------------------------
+-- ============================================================
+-- Christmas Houses — v2.0 REWRITE
+-- ============================================================
 local HouseSection = ChristmasTab:CreateSection("Christmas Houses")
 
 local function fireHouseWithBuf(buf, n)
@@ -922,85 +929,25 @@ local function fireHouseWithBuf(buf, n)
     return ok
 end
 
-local function getHouseSource()
-    if Runtime.HouseBuf and Runtime.HouseBuf ~= DEFAULT_HOUSE_BUF then
-        return "captured", Runtime.HouseBuf
-    end
-    return "default", Runtime.HouseBuf or DEFAULT_HOUSE_BUF
-end
-
 -- ============================================================
--- v1.9: FORCE toggle — spams all 7 houses rapidly in bursts
+-- Auto Houses (main toggle — was "Force Collect All")
+-- Fires 1-7 sequentially, 0.5s between each (= 2 fires/sec, safe)
 -- ============================================================
-makePersistentSlider(HouseSection, {
-    Name = "Force Burst Delay (between 7 fires)", Key = "ForceBurstDelay",
-    Range = {0.05, 1.0}, Increment = 0.05, Suffix = "s",
-})
-
-makePersistentSlider(HouseSection, {
-    Name = "Force Cycle Delay (between bursts)", Key = "ForceCycleDelay",
-    Range = {0.1, 10.0}, Increment = 0.1, Suffix = "s",
-})
-
 makePersistentToggle(HouseSection, {
-    Name = "Auto Collect Houses (FORCE)", Key = "AutoHousesForce",
+    Name = "Auto Houses", Key = "AutoHouses",
     OnEnable = function()
-        local source = getHouseSource()
-        Window:Notify({
-            Title = "Force Houses ON",
-            Content = string.format(
-                "Spamming 1-7 in bursts using %s buffer. Burst gap: %.2fs, cycle gap: %.1fs",
-                source,
-                Saved.ForceBurstDelay or 0.1,
-                Saved.ForceCycleDelay or 0.5
-            ),
-            Type = "Success",
-            Duration = 5,
-        })
-
-        startLoop("AutoHousesForce", function()
-            local buf = Runtime.HouseBuf or DEFAULT_HOUSE_BUF
-            if not buf then return end
-            local burstDelay = tonumber(Saved.ForceBurstDelay) or 0.1
-            local cycleDelay = tonumber(Saved.ForceCycleDelay) or 0.5
-
-            for i = 1, 7 do
-                if not Toggles.AutoHousesForce then return end
-                fireHouseWithBuf(buf, i)
-                task.wait(burstDelay)
-            end
-
-            -- cycle delay is enforced by startLoop interval; we return immediately
-            -- but use a marker to prevent over-firing if cycleDelay < 0.1
-        end, function()
-            return tonumber(Saved.ForceCycleDelay) or 0.5
-        end, true)
-    end,
-    OnDisable = function() stopLoop("AutoHousesForce") end,
-})
-
--- ============================================================
--- Normal (non-force) house controls
--- ============================================================
-makePersistentSlider(HouseSection, {
-    Name = "House Fire Delay (normal mode)", Key = "HouseDelay",
-    Range = {0.1, 2.0}, Increment = 0.1, Suffix = "s",
-})
-
-makePersistentToggle(HouseSection, {
-    Name = "Stop Houses On Present (normal mode)", Key = "StopHousesOnPresent",
-    OnEnable = function() end, OnDisable = function() end,
-})
-
-makePersistentToggle(HouseSection, {
-    Name = "Auto Collect Houses (normal, 30s)", Key = "AutoHouses",
-    OnEnable = function()
-        local source = getHouseSource()
-        if source == "default" then
+        if not Runtime.HouseBuf then
             Window:Notify({
-                Title = "House Remote",
-                Content = "No capture yet — using default buffer.",
+                Title = "Auto Houses ON",
+                Content = "Using default buffer. Click a house once if it stops working (captures current-session header).",
                 Type = "Warning",
+                Duration = 5,
+            })
+        else
+            Window:Notify({
+                Title = "Auto Houses ON",
+                Content = "Firing 1-7 sequentially, 0.5s between each (~2 fires/sec).",
+                Type = "Success",
                 Duration = 5,
             })
         end
@@ -1008,97 +955,49 @@ makePersistentToggle(HouseSection, {
         startLoop("AutoHouses", function()
             local buf = Runtime.HouseBuf or DEFAULT_HOUSE_BUF
             if not buf then return end
-            if Saved.StopHousesOnPresent and getPresent() then return end
 
-            local delay = tonumber(Saved.HouseDelay) or 0.5
+            -- Fire 1-7 with 0.5s gap between each = 2/sec = under rate limit
             for i = 1, 7 do
-                if not Toggles.AutoHouses then break end
-                if Saved.StopHousesOnPresent and getPresent() then break end
+                if not Toggles.AutoHouses then return end
                 local ok = fireHouseWithBuf(buf, i)
-                log("house", i, ok and "fired" or "failed")
-                task.wait(delay)
+                log("Auto Houses: house", i, ok and "fired" or "failed")
+                task.wait(HOUSE_FIRE_GAP)
             end
-        end, 30, true)
+        end, 0.1, true)
     end,
     OnDisable = function() stopLoop("AutoHouses") end,
 })
 
 -- ============================================================
--- Info / debug buttons
+-- 7 individual Force House toggles (each fires its house every 3s)
 -- ============================================================
-HouseSection:CreateButton({
-    Name = "Status: Show House Remote Info",
-    Callback = function()
-        local source, buf = getHouseSource()
-        print("[AutoFarm] === HOUSE REMOTE STATUS ===")
-        print("Watcher installed:", _G._AutoFarmWatcherInstalled == true)
-        print("Ever captured:", Runtime.HouseEverCaptured)
-        print("Source:", source)
-        print("Buffer length:", #buf)
-        print("Buffer (quoted):", string.format("%q", buf))
-        print("Matches default:", buf == DEFAULT_HOUSE_BUF)
-        print("--- Force mode ---")
-        print("AutoHousesForce:", Saved.AutoHousesForce)
-        print("ForceBurstDelay:", Saved.ForceBurstDelay)
-        print("ForceCycleDelay:", Saved.ForceCycleDelay)
-        print("running.AutoHousesForce:", running.AutoHousesForce)
-        print("--- Normal mode ---")
-        print("AutoHouses:", Saved.AutoHouses)
-        print("HouseDelay:", Saved.HouseDelay)
-        print("[AutoFarm] ============================")
-
-        Window:Notify({
-            Title = "House Remote",
-            Content = string.format(
-                "Source: %s | Force: %s | Burst: %.2fs | Cycle: %.1fs",
-                source,
-                Saved.AutoHousesForce and "ON" or "OFF",
-                Saved.ForceBurstDelay or 0.1,
-                Saved.ForceCycleDelay or 0.5
-            ),
-            Type = (source == "captured") and "Success" or "Warning",
-            Duration = 6,
-        })
-    end,
-})
-
-HouseSection:CreateButton({
-    Name = "Test: Fire All Houses (1-7, manual=true)",
-    Callback = function()
-        local source, buf = getHouseSource()
-        local delay = tonumber(Saved.HouseDelay) or 0.5
-        local ok = 0
-        for i = 1, 7 do
-            if fireHouseWithBuf(buf, i) then ok = ok + 1 end
-            task.wait(delay)
-        end
-        Window:Notify({
-            Title = "Test Houses",
-            Content = string.format("%d/7 sent (using %s buf, delay %.1fs)", ok, source, delay),
-            Type = (ok == 7) and "Success" or "Warning",
-            Duration = 4,
-        })
-    end,
-})
-
-HouseSection:CreateButton({
-    Name = "Debug: Force Reinstall Watcher",
-    Callback = function()
-        _G._AutoFarmWatcherInstalled = nil
-        installRemoteWatcher(function(opts) Window:Notify(opts) end)
-        task.wait(0.5)
-        Window:Notify({
-            Title = "Watcher Reinstall",
-            Content = _G._AutoFarmWatcherInstalled and "Installed OK" or "FAILED — check F9",
-            Type = _G._AutoFarmWatcherInstalled and "Success" or "Error",
-            Duration = 5,
-        })
-    end,
-})
+for houseNum = 1, 7 do
+    makePersistentToggle(HouseSection, {
+        Name = "Force House #" .. houseNum,
+        Key = "ForceHouse_" .. houseNum,
+        OnEnable = function()
+            if not Runtime.HouseBuf then
+                Window:Notify({
+                    Title = "Force House #" .. houseNum .. " ON",
+                    Content = "Using default buffer. Click a house once to capture current-session header.",
+                    Type = "Warning",
+                    Duration = 5,
+                })
+            end
+            startLoop("ForceHouse_" .. houseNum, function()
+                local buf = Runtime.HouseBuf or DEFAULT_HOUSE_BUF
+                if not buf then return end
+                local ok = fireHouseWithBuf(buf, houseNum)
+                log("Force House #" .. houseNum, ok and "fired" or "failed")
+            end, FORCE_HOUSE_CYCLE, true)
+        end,
+        OnDisable = function() stopLoop("ForceHouse_" .. houseNum) end,
+    })
+end
 
 HouseSection:CreateParagraph({
-    Title = "v1.9 — FORCE mode",
-    Content = "• Auto Collect Houses (FORCE): spams 7 houses in a tight burst (default 0.1s between each), then repeats every 0.5s. Matches the 'spam test button' behavior you confirmed works.\n• Tune Force Burst Delay for server rate limits (0.05–1.0s).\n• Tune Force Cycle Delay to control how fast bursts repeat (0.1–10s).\n• Both FORCE and normal Auto Houses can be on simultaneously — use the one that works best for you.\n• If Force mode still only hits 2 houses, raise Force Burst Delay — the server may be rate-limiting you.",
+    Title = "v2.0 — How it works",
+    Content = "• Auto Houses: fires houses 1-7 sequentially, 0.5s between each (~2 fires/sec). This matches the rate your manual test button works at. Server rate-limits beyond ~2 fires/sec, so this is the max reliable speed.\n\n• Force House #1-#7: each toggle fires its specific house every 3 seconds. Use these to force-collect a specific house repeatedly.\n\n• Buffer: uses captured buffer (from clicking any house manually) or falls back to default. Watcher auto-captures on your first manual click.\n\n• If Auto Houses still only collects 2, check F9 with Debug Logging ON — the log will show which houses fired vs failed. If some fail, the server is rate-limiting; wait a few seconds and re-toggle.",
 })
 
 -- ============================================================
@@ -1141,7 +1040,7 @@ ConfigSection:CreateButton({
 -- ============================================================
 Window:Notify({
     Title = "Auto Farm Loaded",
-    Content = "v1.9 — Added 'Auto Collect Houses (FORCE)' toggle. Spams 1-7 in rapid bursts.",
+    Content = "v2.0 — House section rewritten. Auto Houses fires 1-7 at 2/sec (rate-limit safe). 7 Force House toggles added.",
     Type = "Success",
     Duration = 5,
 })
